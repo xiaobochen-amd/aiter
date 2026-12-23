@@ -3077,6 +3077,7 @@ def _get_compiled_gather_reduce(
     vec_dwords: int = 2,
     w_dtype: str = "f32",
     addend_scale: float | None = None,
+    block_threads: int = 256,
 ):
     """Compile and cache the one-pass MoE gather-reduce kernel."""
     from aiter.ops.flydsl.kernels.moe_gather_reduce import (
@@ -3085,7 +3086,14 @@ def _get_compiled_gather_reduce(
 
     # The handle of the AOT cache entry: a hit never builds the kernel.
     return build_moe_gather_reduce_module.lazy(
-        model_dim, topk, out_dtype, split_k, vec_dwords, w_dtype, addend_scale
+        model_dim,
+        topk,
+        out_dtype,
+        split_k,
+        vec_dwords,
+        w_dtype,
+        addend_scale,
+        block_threads,
     )
 
 
@@ -3094,6 +3102,15 @@ def _choose_gather_reduce_vec(token_num: int, model_dim: int) -> int:
     out_dwords = int(model_dim) // 2
     n_iters_v4 = (out_dwords + 256 * 4 - 1) // (256 * 4)
     return 4 if int(token_num) * n_iters_v4 >= 256 else 2
+
+
+def _choose_gather_reduce_block(token_num: int, model_dim: int, vec: int) -> int:
+    """Lanes of a gather-reduce workgroup: a whole row once there are tokens enough
+    to keep every CU busy with one workgroup a token, else 256."""
+    row_lanes, rest = divmod(int(model_dim) // 2, vec)
+    if token_num <= 1024 or rest or row_lanes % 32 or not 256 < row_lanes <= 1024:
+        return 256
+    return row_lanes
 
 
 @functools.cache
@@ -3460,6 +3477,7 @@ def flydsl_moe_gather_reduce(
             and addend.is_contiguous()
         ), f"addend must be a contiguous ({token_num}, {model_dim}) {grouped_out.dtype}"
     gather_vec = _choose_gather_reduce_vec(token_num, model_dim)
+    block_threads = _choose_gather_reduce_block(token_num, model_dim, gather_vec)
     launch = _get_compiled_gather_reduce(
         model_dim,
         topk,
@@ -3468,6 +3486,7 @@ def flydsl_moe_gather_reduce(
         gather_vec,
         w_dtype,
         None if addend is None else float(addend_scale),
+        block_threads,
     )
     slice_stride_dw = E * max_m * (model_dim // 2)
     # Skip dead-tail output tokens whose route map is unwritten. Default (no
