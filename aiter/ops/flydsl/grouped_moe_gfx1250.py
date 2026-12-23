@@ -1132,6 +1132,7 @@ def _grouped_a8w4_tdm_moe(
         and not _fused_tp_route
         and data_format == "a8w4"
         and a1_scale is None
+        and persistent_lookahead != 3  # chained tiles take no row-major scales
         and plan_quant_eligible(hidden_states, topk_ids, E)
     )
     if _plan_quant:
@@ -1526,7 +1527,11 @@ def _grouped_a8w4_tdm_moe(
         and int(token_num) >= _rm_min_tokens
         and os.environ.get("AITER_TDM_ROW_MAJOR_A1_SCALE", "1") in ("1", "true", "True")
     )
-    _row_major_ascale = (_compact and _prequantized) or _row_major_a1
+    # The plan + quant launch writes them row-major too: a row's scales are one line then
+    # instead of one a k128, and its few rows an expert leave GEMM1 bound by the weights.
+    _row_major_ascale = (
+        (_compact and _prequantized) or _row_major_a1 or bool(_plan_quant)
+    )
     # Local quant instead writes one compact row-major row per token and rebuilds
     # the interleaved layout gemm1 reads in a second pass, so neither write lands
     # 4 B per cache line. A compact plan drives the GEMM off recv rows and passes
@@ -1619,7 +1624,6 @@ def _grouped_a8w4_tdm_moe(
                 experts=E,
                 contiguous_m=contiguous_m,
                 tile_m=_align_m,
-                wmma_rep=wmma_rep,
                 quant_mode=_quant_mode,
                 expert_tile_m=min(tile_m, tile_m2),
             )
