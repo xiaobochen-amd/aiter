@@ -17,20 +17,34 @@ import torch
 from aiter import ActivationType, QuantType, dtypes
 from aiter.ops.flydsl import grouped_moe_gfx1250 as grouped
 
-NAME = "qwen38_flash_next_gfx1250_a8w4_prefill_tuned_grouped_fmoe.csv"
-TABLE = Path(__file__).resolve().parents[2] / "aiter/configs/model_configs" / NAME
 FP8 = torch.float8_e4m3fn
 
 
-@pytest.fixture(autouse=True)
-def table(monkeypatch):
-    monkeypatch.setenv("AITER_CONFIG_GROUPED_FMOE", str(TABLE))
+@pytest.fixture(autouse=True, params=["merged tables", "another model's table"])
+def tables(request, monkeypatch, tmp_path):
+    """The rows must not depend on the tables aiter merges, nor on
+    AITER_CONFIG_GROUPED_FMOE, which SGLang sets to its own file for another model."""
+    if request.param == "merged tables":
+        monkeypatch.delenv("AITER_CONFIG_GROUPED_FMOE", raising=False)
+    else:
+        with open(grouped._QWEN38_PREFILL_CSV) as f:
+            columns = f.readline()
+        other = tmp_path / "other_model_fmoe.csv"
+        other.write_text(columns)
+        monkeypatch.setenv("AITER_CONFIG_GROUPED_FMOE", str(other))
     monkeypatch.setattr(grouped, "get_gfx", lambda: "gfx1250")
+    caches = (
+        grouped._find_grouped_config,
+        grouped._qwen38_prefill_rows,
+        grouped._qwen38_prefill_row,
+    )
     grouped._GROUPED_CONFIG_CACHE.clear()
-    grouped._find_grouped_config.cache_clear()
+    for cache in caches:
+        cache.cache_clear()
     yield
     grouped._GROUPED_CONFIG_CACHE.clear()
-    grouped._find_grouped_config.cache_clear()
+    for cache in caches:
+        cache.cache_clear()
 
 
 def tiles(tokens, inter_dim, topk=11, q_dtype_a=FP8):
@@ -75,19 +89,16 @@ def test_rows_from_1025_tokens(inter_dim):
 
 
 def test_other_calls_take_no_row():
-    assert tiles(4096, 512)[0] is None
-    assert tiles(4096, 640, topk=10)[0] is None
-    assert tiles(4096, 640, q_dtype_a=dtypes.fp4x2)[0] is None
+    # A merged table may hold a row for them, but none of these.
+    for call in (
+        dict(inter_dim=512),
+        dict(inter_dim=640, topk=10),
+        dict(inter_dim=640, q_dtype_a=dtypes.fp4x2),
+    ):
+        assert not tiles(4096, **call)[1].get("persistent_lookahead")
 
 
-def test_default_table_list_holds_the_rows(monkeypatch):
-    """The merged table aiter loads by itself, not only the file named above."""
-    from aiter.jit.core import AITER_CONFIGS
-
-    monkeypatch.delenv("AITER_CONFIG_GROUPED_FMOE")
-    grouped._GROUPED_CONFIG_CACHE.clear()
-    grouped._find_grouped_config.cache_clear()
-    assert AITER_CONFIGS.AITER_CONFIG_GROUPED_FMOE_FILE != str(TABLE)
-    for inter_dim in (640, 768):
-        kw = tiles(16384, inter_dim)[1]
-        assert (kw["persistent_workers"], kw["persistent_lookahead"]) == (512, 3)
+def test_table_stays_out_of_the_merged_ones():
+    """The merge takes every model_configs/*tuned_grouped_fmoe*.csv."""
+    assert Path(grouped._QWEN38_PREFILL_CSV).is_file()
+    assert "tuned_grouped_fmoe" not in grouped._QWEN38_PREFILL_CSV

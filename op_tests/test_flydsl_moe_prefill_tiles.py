@@ -5,6 +5,9 @@
 rows and the worker loop that reads its next tile's lookup ahead. Both must give the
 bytes of the default tiles in the plain grid."""
 
+import importlib.util
+from pathlib import Path
+
 import pytest
 import torch
 
@@ -97,6 +100,9 @@ def _run(inputs, inter_dim):
     ).clone()
 
 
+_SPIED = ("tile_m", "persistent_workers", "persistent_lookahead")
+
+
 def _spy(monkeypatch):
     """What the GEMMs and the reduce are launched with, newest last."""
     calls = {"gemm": [], "reduce": []}
@@ -106,12 +112,7 @@ def _spy(monkeypatch):
     )
 
     def spy_gemm(*args, **kwargs):
-        calls["gemm"].append(
-            tuple(
-                kwargs[k]
-                for k in ("tile_m", "persistent_workers", "persistent_lookahead")
-            )
-        )
+        calls["gemm"].append(tuple(kwargs[k] for k in _SPIED))
         return launch(*args, **kwargs)
 
     def spy_reduce(*args):
@@ -142,6 +143,50 @@ def test_prefill_row_gives_the_default_tiles_bytes(monkeypatch, tokens, inter_di
     assert torch.equal(tuned, _run(inputs, inter_dim))
     assert calls["gemm"][2:] == [(64, 0, 0), (64, 0, 0)] and calls["reduce"][1] == 256
     assert tuned.isfinite().all() and not tuned[tokens - tokens // 16 :].any()
+
+
+@pytest.mark.parametrize("tokens", [2048, 8192, 16384])
+def test_fused_moe_takes_the_prefill_row(monkeypatch, tmp_path, tokens):
+    """The model's call, fused_moe, in a process whose AITER_CONFIG_GROUPED_FMOE names
+    another model's table, as SGLang sets it when it loads its models."""
+    other = tmp_path / "other_model_fmoe.csv"
+    with open(grouped._QWEN38_PREFILL_CSV) as f:
+        other.write_text(f.readline())
+    monkeypatch.setenv("AITER_CONFIG_GROUPED_FMOE", str(other))
+    monkeypatch.setenv("AITER_FORCE_A8W4", "1")
+    caches = (grouped._find_grouped_config, grouped._qwen38_prefill_row)
+    grouped._GROUPED_CONFIG_CACHE.clear()
+    for cache in caches:
+        cache.cache_clear()
+    path = Path(__file__).parent / "flydsl_tests" / "test_flydsl_grouped_gemm.py"
+    spec = importlib.util.spec_from_file_location("_prefill_grouped_moe", path)
+    runner = importlib.util.module_from_spec(spec)
+    device = torch.get_default_device()
+    try:
+        spec.loader.exec_module(runner)
+        # The bytes are compared above and in the grouped GEMM tests.
+        monkeypatch.setattr(runner, "_torch_moe_ref", lambda x, *a, **k: x * 0)
+        calls = _spy(monkeypatch)
+        out, *_ = runner._run_grouped_via_fused_moe(
+            experts=E,
+            tokens=tokens,
+            topk=TOPK,
+            model_dim=DIM,
+            inter_dim=640,
+            data_format="a8w4",
+            activation=ActivationType.Silu,
+            use_bias=False,
+            shared_experts=1,
+        )
+    finally:
+        torch.set_default_device(device)
+        grouped._GROUPED_CONFIG_CACHE.clear()
+        for cache in caches:
+            cache.cache_clear()
+    knobs = _tiles(tokens, 640)[1]
+    assert calls["gemm"] == [tuple(knobs[k + end] for k in _SPIED) for end in ("", "2")]
+    assert all(workers and ahead for _, workers, ahead in calls["gemm"])
+    assert calls["reduce"] == [DIM // 8] and out.isfinite().all()
 
 
 def test_up_to_1024_tokens_nothing_changes(monkeypatch):

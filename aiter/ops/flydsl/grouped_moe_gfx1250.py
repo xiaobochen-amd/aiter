@@ -190,6 +190,13 @@ _QWEN38_SMALLM_CSV = os.path.join(
     "model_configs",
     "qwen38_flash_next_gfx1250_a8w4_smallm_grouped.csv",
 )
+# The same model's prefill tiles, from _QWEN38_PREFILL_MIN_M tokens on. Read directly like
+# the decode table: AITER_CONFIG_GROUPED_FMOE replaces the merged tables, and a framework
+# may set it for another model's rows.
+_QWEN38_PREFILL_CSV = os.path.join(
+    os.path.dirname(_QWEN38_SMALLM_CSV),
+    "qwen38_flash_next_gfx1250_a8w4_prefill_grouped.csv",
+)
 
 
 def grouped_config_path() -> str:
@@ -2198,6 +2205,9 @@ def resolve_strict_q_dtype_a(
 
 _QWEN38_SMALLM_MAX_M = 768
 
+# First token count of the prefill table's rows.
+_QWEN38_PREFILL_MIN_M = 1025
+
 # SGLang's fused Qwen3.8 router (SGLANG_ROCM_MOE_ROUTER_SLOT_CLAIM) claims the
 # route slots itself and hands the masked rows (slot + expert * route_max_m) and the
 # per-expert counts to the next grouped MoE call on this thread; that call then skips its
@@ -2484,6 +2494,14 @@ def _qwen38_smallm_rows():
         return tuple(csv.DictReader(f))
 
 
+@functools.cache
+def _qwen38_prefill_rows():
+    if not os.path.exists(_QWEN38_PREFILL_CSV):
+        return ()
+    with open(_QWEN38_PREFILL_CSV, newline="") as f:
+        return tuple(csv.DictReader(f))
+
+
 def _qwen38_smallm_keys(activation, dtype, q_dtype_w, quant_type) -> tuple:
     """The key columns of the Qwen3.8 decode table besides the shape and q_dtype_a, as
     (column, value) pairs for _qwen38_smallm_row: the device and the call's dtypes."""
@@ -2509,8 +2527,43 @@ def _qwen38_smallm_row(
 
     The framework may pad the experts to a multiple of 256 (640 -> 768), which adds
     whole N and K tiles: a row serves its own width and that width padded."""
+    return _qwen38_match(
+        _qwen38_smallm_rows(),
+        token_count,
+        model_dim,
+        inter_dim,
+        experts,
+        topk,
+        q_dtype_a,
+        keys,
+    )
+
+
+@functools.lru_cache(maxsize=1024)
+def _qwen38_prefill_row(
+    token_count, model_dim, inter_dim, experts, topk, q_dtype_a, keys
+):
+    """The same for the prefill table, whose largest row also serves more tokens."""
+    rows = _qwen38_prefill_rows()
+    largest = max((int(row["token"]) for row in rows), default=0)
+    return _qwen38_match(
+        rows,
+        min(token_count, largest),
+        model_dim,
+        inter_dim,
+        experts,
+        topk,
+        q_dtype_a,
+        keys,
+    )
+
+
+def _qwen38_match(
+    rows, token_count, model_dim, inter_dim, experts, topk, q_dtype_a, keys
+):
+    """The lookup of _qwen38_smallm_row in ``rows``."""
     best = None
-    for row in _qwen38_smallm_rows():
+    for row in rows:
         width = int(row["inter_dim"])
         if (
             int(row["model_dim"]) != model_dim
@@ -2562,9 +2615,14 @@ def resolve_tdm_tiles(
     current one) leaves it at the default ``True``.
     """
     tile_m, n_warp, num_buffers = 64, 4, 2
-    cfg_row = None
-    if not ep_fused and 0 < int(csv_token_count) <= _QWEN38_SMALLM_MAX_M:
-        cfg_row = _qwen38_smallm_row(
+    cfg_row = qwen38_row = None
+    if not ep_fused:
+        if 0 < int(csv_token_count) <= _QWEN38_SMALLM_MAX_M:
+            qwen38_row = _qwen38_smallm_row
+        elif int(csv_token_count) >= _QWEN38_PREFILL_MIN_M:
+            qwen38_row = _qwen38_prefill_row
+    if qwen38_row is not None:
+        cfg_row = qwen38_row(
             int(csv_token_count),
             int(model_dim),
             int(inter_dim),
