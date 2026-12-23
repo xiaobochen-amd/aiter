@@ -16,6 +16,7 @@ import torch
 
 from aiter import ActivationType, QuantType, dtypes
 from aiter.ops.flydsl import grouped_moe_gfx1250 as grouped
+from aiter.ops.flydsl.kernels.moe_herd_route_psum import HERD_ROUTE_BLOCK
 
 FP8 = torch.float8_e4m3fn
 
@@ -118,6 +119,14 @@ def test_an_override_takes_no_row(monkeypatch, name, value):
         assert not tiles(tokens, 640)[1].get("persistent_lookahead2")
     monkeypatch.setenv(name, "" if "_TDM_" in name else "0")
     assert tiles(16384, 640)[1]["persistent_lookahead2"] == 3
+
+
+@pytest.mark.parametrize("inter_dim", [640, 768])
+def test_herd_calls_take_no_row(inter_dim):
+    """HERD's route builds no expert map to look ahead in, so the rows must start above
+    the most tokens it takes."""
+    assert not tiles(HERD_ROUTE_BLOCK, inter_dim)[1].get("persistent_lookahead")
+    assert tiles(HERD_ROUTE_BLOCK + 1, inter_dim)[1]["persistent_lookahead"]
 
 
 def test_table_stays_out_of_the_merged_ones():
