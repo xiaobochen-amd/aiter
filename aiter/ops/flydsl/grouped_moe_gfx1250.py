@@ -2152,7 +2152,7 @@ def resolve_strict_q_dtype_a(
     return dtypes.fp8
 
 
-_QWEN38_SMALLM_MAX_M = 256
+_QWEN38_SMALLM_MAX_M = 768
 
 # SGLang's fused Qwen3.8 router (SGLANG_ROCM_MOE_ROUTER_SLOT_CLAIM) claims the
 # route slots itself and hands the masked rows (slot + expert * route_max_m) and the
