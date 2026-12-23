@@ -3288,14 +3288,14 @@ def _get_compiled_contiguous_psum():
 
 
 @functools.cache
-def _get_compiled_contiguous_psum_remap(packed_expert_map: bool = False):
+def _get_compiled_contiguous_psum_remap(packed_expert_map: bool, max_experts: int):
     """Compile and cache the contiguous prefix-sum + row-remap kernel."""
     from aiter.ops.flydsl.kernels.moe_contiguous_psum import (
         build_moe_contiguous_psum_remap_module,
     )
 
     # The handle of the AOT cache entry: a hit never builds the kernel.
-    return build_moe_contiguous_psum_remap_module.lazy(packed_expert_map)
+    return build_moe_contiguous_psum_remap_module.lazy(packed_expert_map, max_experts)
 
 
 @functools.cache
@@ -3515,13 +3515,19 @@ def contiguous_psum_remap(
             current_stream_arg(),
         )
         return starts, psum, contiguous_m_t, None
-    from aiter.ops.flydsl.kernels.moe_contiguous_psum import MAX_REMAP_EXPERTS
+    from aiter.ops.flydsl.kernels.moe_contiguous_psum import (
+        MAX_EXPERTS_PER_BLOCK,
+        MAX_REMAP_EXPERTS,
+    )
 
     assert experts <= MAX_REMAP_EXPERTS, (
         f"contiguous_psum_remap holds one start per expert in LDS: "
         f"experts={experts} exceeds MAX_REMAP_EXPERTS={MAX_REMAP_EXPERTS}"
     )
-    launch = _get_compiled_contiguous_psum_remap(bool(packed_expert_map))
+    launch = _get_compiled_contiguous_psum_remap(
+        bool(packed_expert_map),
+        _tdm_align_up(experts, MAX_EXPERTS_PER_BLOCK),
+    )
     _run_compiled(
         launch,
         ptr_arg(masked_m_i32),
