@@ -5,7 +5,7 @@
 the columns, in the order, of a torch stable sort and of the block radix kernel it stands
 in for, whatever the scores; and which calls take it.
 
-    pytest op_tests/test_flydsl_topk_wave_stream.py
+    python3 op_tests/test_flydsl_topk_wave_stream.py
 """
 
 from unittest.mock import patch
@@ -13,18 +13,15 @@ from unittest.mock import patch
 import pytest
 import torch
 
-if not torch.cuda.is_available():
-    pytest.skip("needs a GPU", allow_module_level=True)
-
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from aiter.ops.flydsl.kernels.topk import topk_per_row_wave_stream as wave_stream
 from aiter.ops.flydsl.topk.topk_per_row import flydsl_radix_topk_one_block
 
-if get_gfx_runtime() != "gfx1250":
-    pytest.skip("gfx1250 only", allow_module_level=True)
+SERVED = torch.cuda.is_available() and get_gfx_runtime() == "gfx1250"
+pytestmark = pytest.mark.skipif(not SERVED, reason="gfx1250 only")
 
 K = 512
-ROWS = wave_stream._MIN_ROWS_PER_CU * get_cu_num()
+ROWS = wave_stream._MIN_ROWS_PER_CU * get_cu_num() if SERVED else 0
 
 
 def _topk(
@@ -175,3 +172,7 @@ def test_other_calls_keep_the_radix_kernel():
         _topk(logits, n, stable=False)
         _topk(logits, n, values=values)
         assert not launcher.called
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__]))
