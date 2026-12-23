@@ -60,7 +60,7 @@ TOKEN_STEP = 128
 def plan_quant_shape(m: int, block_iters: int, groups_per_wave: int | None = None):
     """(route_tokens, groups_per_wave, workgroups) at m tokens."""
     if groups_per_wave is None:
-        groups_per_wave = 2 if m <= 512 else 5
+        groups_per_wave = 1 if m <= 256 else 2 if m <= 512 else 5
     waves = m * (block_iters // groups_per_wave)
     return (
         -(-m // TOKEN_STEP) * TOKEN_STEP,

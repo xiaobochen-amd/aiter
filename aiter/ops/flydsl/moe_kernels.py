@@ -3783,10 +3783,10 @@ def _get_compiled_token_multidest_quant(
 
 # One launch for the expert layout and the A quant (kernels/moe_plan_quant_gfx1250.py):
 # every workgroup reads all the ids, so it is for decode-sized batches, on the MoE shape
-# (model_dim, experts, topk) it was measured on (Qwen3.8-Flash-Next's). Smaller batches
-# have a fused route + psum launch or a front end of their own.
+# (model_dim, experts, topk) it was measured on (Qwen3.8-Flash-Next's). Up to 186 tokens
+# its routes fit the fused route + psum launch, or a front end of their own.
 _PLAN_QUANT_SHAPES = frozenset({(2560, 513, 11)})
-_PLAN_QUANT_MIN_TOKENS = 257
+_PLAN_QUANT_MIN_TOKENS = 187
 PLAN_QUANT_MAX_TOKENS = 1024
 
 

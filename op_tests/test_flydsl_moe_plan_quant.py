@@ -99,7 +99,7 @@ def _contiguous_m(m, align):
 @pytest.mark.parametrize("unrouted", [False, True], ids=["routed", "unrouted"])
 @pytest.mark.parametrize("groups", [None, 1, 10])
 @pytest.mark.parametrize("wmma_rep, align", [(1, 16), (2, 32), (4, 64)])
-@pytest.mark.parametrize("m", [16, 257, 384, 513, 1000, 1024])
+@pytest.mark.parametrize("m", [16, 187, 256, 257, 384, 513, 1000, 1024])
 def test_layout_and_quant(m, wmma_rep, align, groups, unrouted):
     x, ids, cm = _hidden(m, m), _ids(m, m + 1, unrouted), _contiguous_m(m, align)
     if unrouted:
@@ -160,8 +160,11 @@ def test_gate():
         ids = torch.empty(m, topk, dtype=ids_dtype, device="cuda")
         return moe_kernels.plan_quant_eligible(x, ids, EXPERTS)
 
+    # From the first batch whose routes do not fit the fused route + psum launch.
+    least = gm._FUSED_ROUTE_PSUM_MAX_NUMEL // TOPK + 1
     most = moe_kernels.PLAN_QUANT_MAX_TOKENS
-    assert [taken(m) for m in (256, 257, most, most + 1)] == [False, True, True, False]
+    sizes = (least - 1, least, most, most + 1)
+    assert [taken(m) for m in sizes] == [False, True, True, False]
     assert not taken(400, dtype=torch.float16)
     assert not taken(400, ids_dtype=torch.int64)
     assert not taken(400, topk=8)
@@ -252,7 +255,9 @@ def _count_plans(monkeypatch):
 
 
 @pytest.mark.parametrize("width", WIDTHS)
-@pytest.mark.parametrize("m", [256, 257, 288, 400, 512, 640, 768, 1000, 1024, 1025])
+@pytest.mark.parametrize(
+    "m", [176, 186, 187, 224, 256, 257, 288, 400, 512, 640, 768, 1000, 1024, 1025]
+)
 def test_grouped_moe_output(monkeypatch, width, m):
     calls = _count_plans(monkeypatch)
     for unrouted in (False, True):
@@ -260,7 +265,7 @@ def test_grouped_moe_output(monkeypatch, width, m):
         ref = _separate(monkeypatch, width, *call)
         assert not calls
         out = _moe(width, *call)
-        assert calls == ([m] if 257 <= m <= 1024 else [])
+        assert calls == ([m] if 187 <= m <= 1024 else [])
         calls.clear()
         assert out.isfinite().all() and torch.equal(out, ref)
         if unrouted:
@@ -268,7 +273,7 @@ def test_grouped_moe_output(monkeypatch, width, m):
 
 
 @pytest.mark.parametrize("width", WIDTHS)
-@pytest.mark.parametrize("m", [320, 768])
+@pytest.mark.parametrize("m", [192, 320, 768])
 def test_cuda_graph_replay(monkeypatch, width, m):
     x, ids, weights = _call(m, 0)
     calls = _count_plans(monkeypatch)
