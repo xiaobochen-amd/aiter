@@ -3718,7 +3718,7 @@ def token_multidest_eligible(token_num: int, topk: int) -> bool:
 # on (Qwen3.8-Flash-Next's MoE) takes it; other MoEs past topk 8 keep the route
 # kernel.
 _COMPACT_MULTIDEST_SHAPES = frozenset({(2560, 11)})
-_COMPACT_MULTIDEST_MIN_TOKENS = 2048
+_COMPACT_MULTIDEST_MIN_TOKENS = 1025
 
 
 def compact_multidest_eligible(
@@ -3726,7 +3726,7 @@ def compact_multidest_eligible(
 ) -> bool:
     """``token_multidest_eligible`` for a call that passes ``row_to_token`` (the
     compact scale path): past topk 8 it also takes the measured (model_dim, topk)
-    from 2048 tokens at wmma_rep >= 2."""
+    from 1025 tokens at wmma_rep >= 2."""
     return token_multidest_eligible(token_num, topk) or (
         (int(model_dim), int(topk)) in _COMPACT_MULTIDEST_SHAPES
         and int(token_num) >= _COMPACT_MULTIDEST_MIN_TOKENS
