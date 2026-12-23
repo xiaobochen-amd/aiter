@@ -3814,12 +3814,13 @@ def _get_compiled_plan_quant(*build):
         build_moe_plan_quant_module,
     )
 
-    return build_moe_plan_quant_module(*build)
+    # The handle of the AOT cache entry: a hit never builds the kernel.
+    return build_moe_plan_quant_module.lazy(*build)
 
 
 def flydsl_moe_plan_quant(
     hidden: torch.Tensor,  # (M, feat_dim) bf16
-    topk_ids: torch.Tensor,  # (M, topk) int32, distinct within a token
+    topk_ids: torch.Tensor,  # (M, topk) int32
     *,
     experts: int,
     contiguous_m: int,
@@ -3835,7 +3836,8 @@ def flydsl_moe_plan_quant(
     ``flydsl_moe_fused_quant_preshuffle`` writes for the layout of
     ``contiguous_psum_remap`` (expert starts aligned to ``tile_m``, its packed expert map
     of ``expert_tile_m`` rows a tile, None without one), except that an expert's rows are
-    in token order.
+    in token order. An id outside [0, experts), e.g. -1 in a pad row, takes no row; the
+    routes of an id repeated within a token share its first row.
     """
     from aiter.ops.flydsl.kernels.moe_fused_route_quant_scatter import _quant_layout
     from aiter.ops.flydsl.kernels.moe_plan_quant_gfx1250 import plan_quant_shape
@@ -3893,7 +3895,6 @@ def flydsl_moe_plan_quant(
         token_num,
         int(tile_m),
         int(expert_tile_m or tile_m),
-        int(contiguous_m),
         blocks,
         current_stream_arg(),
     )

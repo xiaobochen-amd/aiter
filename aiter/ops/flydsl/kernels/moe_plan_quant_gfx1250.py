@@ -12,14 +12,16 @@ of contiguous_psum_remap, for GEMMs that look their expert up by tile: per
 ``expert_tile_m`` rows, the expert (bit 31 past its first tile) and the end of its rows.
 
 Every workgroup reads all ids and derives the whole layout itself, so nothing waits across
-workgroups. One LDS counter per expert holds, packed: the expert's rows, those of tokens
-below the workgroup's first token, and one bit for each of the workgroup's own tokens; a
-route's row is then start + rows below + own bits below. That takes a token's ids to be
-distinct, as a top-k returns them; repeated ids give wrong rows, though none past the
-grouped buffers. A wave quantizes ``groups_per_wave`` of one token's K
-groups; its hidden slice is loaded first, so that latency runs under the plan.
+workgroups. Per expert it keeps in LDS the routes in all and those of tokens below the
+workgroup's first token (one packed counter), and the routes of each of the workgroup's own
+tokens; a route's row is then start + routes of the tokens below. An expert repeated within
+a token (a pad row filled with one id) is counted as often, and its routes share the first
+of these rows: a row's result depends only on its token and expert. A wave quantizes
+``groups_per_wave`` of one token's K groups; its hidden slice is loaded first, so that
+latency runs under the plan.
 """
 
+import functools
 from types import SimpleNamespace
 
 import flydsl.compiler as flyc
@@ -28,6 +30,7 @@ from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, gpu, ptrtoint, range_constexpr, rocdl
 from flydsl.expr.typing import Int32, T
 
+from aiter.ops.flydsl.aot_launch import aot_factory
 from aiter.ops.flydsl.kernels import buffer_ops
 from aiter.ops.flydsl.kernels.moe_fused_route_quant_scatter import (
     _SCALE_RSRC_MAX_BYTES,
@@ -46,15 +49,29 @@ from aiter.ops.flydsl.kernels.tensor_shim import (
 
 WAVE = 32
 WAVES_PER_BLOCK = BLOCK_THREADS // WAVE
-# A counter: rows in all | rows below the workgroup's tokens | a bit per own token.
-ROWS_BITS = 11
-OWN_SHIFT = 2 * ROWS_BITS
-ROWS_MASK = (1 << ROWS_BITS) - 1
 MAX_TOKENS = 1024
-assert MAX_TOKENS <= ROWS_MASK and OWN_SHIFT + WAVES_PER_BLOCK <= 32
-# Ids a lane takes per load, and tokens a build is sized in steps of.
+# counts[e]: routes in all | routes of the tokens below the workgroup's own, << ROWS_BITS.
+ROWS_BITS = 14
+ROWS_MASK = (1 << ROWS_BITS) - 1
+# own[e]: a field of OWN_BITS per own token (a workgroup has at most one a wave).
+OWN_BITS = 32 // WAVES_PER_BLOCK
+MAX_TOPK = (1 << OWN_BITS) - 1
+assert OWN_BITS == 4 and MAX_TOKENS * MAX_TOPK <= ROWS_MASK
+# Ids a lane takes per load, and tokens a build is sized in steps of (few builds serve
+# every m).
 IDS_PER_LOAD = 4
-TOKEN_STEP = 128
+TOKEN_STEP = 256
+
+
+def _lds_atomic_add(ptr, value):
+    llvm.AtomicRMWOp(
+        llvm.AtomicBinOp.add,
+        ptr.llvm_ptr,
+        fx.Int32(value).ir_value(),
+        llvm.AtomicOrdering.monotonic,
+        syncscope="workgroup",
+        alignment=4,
+    )
 
 
 def plan_quant_shape(m: int, block_iters: int, groups_per_wave: int | None = None):
@@ -69,6 +86,8 @@ def plan_quant_shape(m: int, block_iters: int, groups_per_wave: int | None = Non
     )
 
 
+@aot_factory("moe_plan_quant")
+@functools.cache
 def build_moe_plan_quant_module(
     feat_dim: int,
     wmma_rep: int,
@@ -83,7 +102,7 @@ def build_moe_plan_quant_module(
     L = _quant_layout(feat_dim, quant_mode, wmma_rep)
     if not L.use_pk8 or L.warps_per_block != WAVES_PER_BLOCK:
         raise NotImplementedError("the MoE plan + quant needs gfx1250 pk8, wave32")
-    assert route_tokens <= MAX_TOKENS and topk <= WAVE
+    assert route_tokens <= MAX_TOKENS and topk <= MAX_TOPK
     assert L.block_iters % groups_per_wave == 0
     n_parts = L.block_iters // groups_per_wave
     id_loads = -(-(route_tokens * topk) // (BLOCK_THREADS * IDS_PER_LOAD))
@@ -97,8 +116,9 @@ def build_moe_plan_quant_module(
 
     @fx.struct
     class PlanStorage:
-        # counts[e]: the packed counter of expert e (0 past the last expert).
+        # The counters of expert e (0 past the last expert), packed as above.
         counts: fx.Array[fx.Int32, slots, 16]
+        own: fx.Array[fx.Int32, slots, 16]
         # starts[w * slots + e]: tile-aligned start of expert e, written and read by
         # wave w alone.
         starts: fx.Array[fx.Int32, WAVES_PER_BLOCK * slots, 16]
@@ -115,7 +135,6 @@ def build_moe_plan_quant_module(
         m: Int32,
         tile_m: Int32,
         expert_tile_m: Int32,
-        grouped_rows: Int32,
     ):
         i32 = T.i32
         c0_i32 = fx.Int32(0)
@@ -180,11 +199,13 @@ def build_moe_plan_quant_module(
 
         lds = fx.SharedAllocator().allocate(PlanStorage).peek()
         counts = lds.counts.ptr
+        own = lds.own.ptr
         starts = lds.starts.ptr
         for j in range_constexpr(-(-slots // BLOCK_THREADS)):
             e = tid + j * BLOCK_THREADS
             if e < slots:
                 counts[e] = c0_i32
+                own[e] = c0_i32
         gpu.barrier()
 
         # ---- count the routes ----
@@ -192,20 +213,12 @@ def build_moe_plan_quant_module(
             for q in range_constexpr(IDS_PER_LOAD):
                 j = base + q
                 e = fx.Int32(ids[q])
-                own = fx.Int32(fx.Uint32(j) // topk) - fx.Int32(token0)
-                below = (own < 0).select(fx.Int32(1 << ROWS_BITS), c0_i32)
-                bit = ((own >= 0) & (own < WAVES_PER_BLOCK)).select(
-                    fx.Int32(1) << (fx.Int32(OWN_SHIFT) + (own & 7)), c0_i32
-                )
+                nth = fx.Int32(fx.Uint32(j) // topk) - fx.Int32(token0)
                 if (j >= first) & (e >= 0) & (e < experts):
-                    llvm.AtomicRMWOp(
-                        llvm.AtomicBinOp.add,
-                        (counts + e).llvm_ptr,
-                        (below + bit + 1).ir_value(),
-                        llvm.AtomicOrdering.monotonic,
-                        syncscope="workgroup",
-                        alignment=4,
-                    )
+                    below = (nth < 0).select(fx.Int32(1 << ROWS_BITS), c0_i32)
+                    _lds_atomic_add(counts + e, below + 1)
+                    if (nth >= 0) & (nth < WAVES_PER_BLOCK):
+                        _lds_atomic_add(own + e, fx.Int32(1) << (nth * OWN_BITS))
         gpu.barrier()
 
         # ---- expert starts: every wave scans all experts (lane l: experts l + 32 i, one
@@ -263,17 +276,16 @@ def build_moe_plan_quant_module(
         # ---- the rows of this wave's token: lane k computes the row of route k ----
         routed = (e_own >= 0) & (e_own < experts)
         e_eff = routed.select(e_own, c0_i32)
-        packed = fx.Uint32(counts[e_eff])
-        own_bits = (packed >> OWN_SHIFT) & (
-            (fx.Uint32(1) << (q_tok - token0)) - fx.Uint32(1)
+        # The fields of the own tokens below this one, summed.
+        fields = fx.Uint32(own[e_eff]) & (
+            (fx.Uint32(1) << ((q_tok - token0) * OWN_BITS)) - fx.Uint32(1)
         )
-        row = (
-            fx.Int32(w_starts[e_eff])
-            + fx.Int32((packed >> ROWS_BITS) & ROWS_MASK)
-            + fx.Int32(fx.ctpop(fx.Int32(own_bits)))
-        )
+        fields = (fields & 0x0F0F0F0F) + ((fields >> 4) & 0x0F0F0F0F)
         row_own = routed.select(
-            fx.min(row, grouped_rows - 1), fx.Int32(DROPPED_ROUTE_ROW)
+            fx.Int32(w_starts[e_eff])
+            + fx.Int32(fx.Uint32(counts[e_eff]) >> ROWS_BITS)
+            + fx.Int32((fields * 0x01010101) >> 24),
+            fx.Int32(DROPPED_ROUTE_ROW),
         )
         if q_ok & (part == 0) & (lane < topk):
             r_t = ptr_buf_tensor(rows_out)
@@ -369,7 +381,6 @@ def build_moe_plan_quant_module(
         m: fx.Int32,
         tile_m: fx.Int32,
         expert_tile_m: fx.Int32,
-        grouped_rows: fx.Int32,
         blocks: fx.Int32,
         stream: fx.Stream = fx.Stream(None),  # noqa: B008
     ):
@@ -384,7 +395,6 @@ def build_moe_plan_quant_module(
             m,
             tile_m,
             expert_tile_m,
-            grouped_rows,
         ).launch(
             grid=(fx.Int64(blocks), 1, 1),
             block=(BLOCK_THREADS, 1, 1),

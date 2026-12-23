@@ -3,13 +3,11 @@
 """Expert layout and A quant of the grouped MoE in one launch (moe_plan_quant_gfx1250).
 
 Against the layout rebuilt in torch and the route-indexed quant kernel on the same rows,
-byte for byte, also with unrouted ids; and the grouped MoE call of Qwen3.8-Flash-Next's
-decode batches, whose output with the one launch equals the one of the separate launches,
-eager and under CUDA-graph replay, for 640-wide experts and their padding to 768.
+byte for byte, also with unrouted and repeated ids; and the grouped MoE call of
+Qwen3.8-Flash-Next's decode batches, whose output with the one launch equals the one of the
+separate launches, eager and under CUDA-graph replay, for 640-wide experts and their
+padding to 768.
 """
-
-import subprocess
-import sys
 
 import pytest
 import torch
@@ -38,43 +36,52 @@ def _hidden(m, seed):
     return x.reshape(m, HIDDEN).to(torch.bfloat16)
 
 
-def _ids(m, seed, unrouted=False):
-    """Uneven top-10 routing plus the shared expert; with ``unrouted`` the last rows are
-    pad rows (-1) and one more route carries -1."""
+def _ids(m, seed, kind="routed"):
+    """Uneven top-10 routing plus the shared expert. "unrouted": the last rows are pad rows
+    (-1) and one more route carries -1; "repeated": the last rows are pad rows filled with
+    one id (0, then the shared expert), and some tokens route to an expert twice; "one id":
+    every route goes to one expert."""
     g = torch.Generator(device="cuda").manual_seed(seed)
     popular = 0.6 * torch.randn(1, EXPERTS - 1, device="cuda", generator=g)
     score = torch.randn(m, EXPERTS - 1, device="cuda", generator=g) + popular
     ids = torch.full((m, TOPK), EXPERTS - 1, dtype=torch.int32, device="cuda")
     ids[:, : TOPK - 1] = score.topk(TOPK - 1, dim=1).indices.int()
-    if unrouted:
+    if kind == "unrouted":
         ids[m - m // 8 :] = -1
         ids[5, 0] = -1
+    elif kind == "repeated":
+        ids[m - m // 8 :] = 0
+        ids[m - m // 16 :] = EXPERTS - 1
+        ids[2:8, 7] = ids[2:8, 1]
+        ids[4, 3] = ids[4, 1]
+    elif kind == "one id":
+        ids[:] = 0
     return ids
 
 
 def _layout(ids, align):
-    """psum, rows of the kept routes (token order inside an expert) and their mask."""
+    """psum, rows of the kept routes and their mask: an expert's rows in token order, one
+    per route, the routes of a token that repeat an expert all on the first of theirs.
+    """
     flat = ids.reshape(-1).long()
     kept = (flat >= 0) & (flat < EXPERTS)
     e = flat[kept]
-    pos = torch.arange(e.numel(), device=e.device)
+    token = (torch.arange(flat.numel(), device=flat.device) // ids.shape[1])[kept]
     count = torch.bincount(e, minlength=EXPERTS)
     padded = (count + align - 1) // align * align
     start = torch.cumsum(padded, 0) - padded
-    order = torch.argsort(e * e.numel() + pos)
+    pair = e * ids.shape[0] + token
+    first = torch.searchsorted(pair.sort().values, pair)
     before = torch.cumsum(count, 0) - count
-    rows = torch.empty_like(e)
-    rows[order] = start[e[order]] + pos - before[e[order]]
-    return (start + count).int(), rows, kept
+    return (start + count).int(), start[e] + first - before[e], kept
 
 
-def _packed_map(psum, ids, align, tile):
+def _packed_map(psum, align, tile):
     """contiguous_psum_remap's packed map: expert | later-tile bit | row end << 32."""
     psum = psum.long()
     e = torch.arange(EXPERTS, device=psum.device)
-    flat = ids.reshape(-1).long()
-    count = torch.bincount(flat[(flat >= 0) & (flat < EXPERTS)], minlength=EXPERTS)
-    tiles = -(-count // align) * align // tile
+    ends = -(-psum // align) * align
+    tiles = torch.diff(ends, prepend=ends[:1] * 0) // tile
     owner = torch.repeat_interleave(e, tiles)
     nth = (
         torch.arange(owner.numel(), device=e.device)
@@ -96,13 +103,14 @@ def _contiguous_m(m, align):
     return -(-(m * TOPK + EXPERTS * (align - 1)) // align) * align
 
 
-@pytest.mark.parametrize("unrouted", [False, True], ids=["routed", "unrouted"])
+@pytest.mark.parametrize("kind", ["routed", "unrouted", "repeated", "one id"])
 @pytest.mark.parametrize("groups", [None, 1, 10])
 @pytest.mark.parametrize("wmma_rep, align", [(1, 16), (2, 32), (4, 64)])
 @pytest.mark.parametrize("m", [16, 187, 256, 257, 384, 513, 1000, 1024])
-def test_layout_and_quant(m, wmma_rep, align, groups, unrouted):
-    x, ids, cm = _hidden(m, m), _ids(m, m + 1, unrouted), _contiguous_m(m, align)
-    if unrouted:
+def test_layout_and_quant(m, wmma_rep, align, groups, kind):
+    x, ids, cm = _hidden(m, m), _ids(m, m + 1, kind), _contiguous_m(m, align)
+    tile = align if kind == "routed" else 16
+    if kind == "unrouted":
         ids[3, 4] = EXPERTS
     payload, scale, psum, rows, packed = moe_kernels.flydsl_moe_plan_quant(
         x,
@@ -111,10 +119,10 @@ def test_layout_and_quant(m, wmma_rep, align, groups, unrouted):
         contiguous_m=cm,
         tile_m=align,
         wmma_rep=wmma_rep,
-        expert_tile_m=16 if unrouted else align,
+        expert_tile_m=tile,
         groups_per_wave=groups,
     )
-    ref_map = _packed_map(psum, ids, align, 16 if unrouted else align)
+    ref_map = _packed_map(psum, align, tile)
     assert torch.equal(packed[: ref_map.numel()], ref_map)
     ref_psum, ref_rows, kept = _layout(ids, align)
     assert torch.equal(psum, ref_psum)
@@ -135,23 +143,6 @@ def test_layout_and_quant(m, wmma_rep, align, groups, unrouted):
         _scale_rows(scale, ref_rows, wmma_rep),
         _scale_rows(ref_scale, ref_rows, wmma_rep),
     )
-
-
-@pytest.mark.parametrize("expert", [0, EXPERTS - 1])
-def test_repeated_ids_stay_inside(expert):
-    m, align = 1024, 32
-    cm = _contiguous_m(m, align)
-    ids = torch.full((m, TOPK), expert, dtype=torch.int32, device="cuda")
-    *_, rows, _ = moe_kernels.flydsl_moe_plan_quant(
-        _hidden(m, 0),
-        ids,
-        experts=EXPERTS,
-        contiguous_m=cm,
-        tile_m=align,
-        wmma_rep=2,
-        expert_tile_m=align,
-    )
-    assert ((rows >= 0) & (rows < cm)).all()
 
 
 def test_gate():
@@ -179,11 +170,6 @@ WIDTHS = [pytest.param(640, id="w640"), pytest.param(768, id="w768")]
 
 
 def _layer(width):
-    # The grouped GEMM launches key their cached kernels without N, which is all
-    # that tells the two widths apart: each width runs in its own process.
-    ran = [w for w in _LAYERS if w != width]
-    if ran:
-        pytest.skip(f"width {ran[0]} ran in this process; run -k w{width} alone")
     if width not in _LAYERS:
         g = torch.Generator(device="cuda").manual_seed(width)
 
@@ -229,11 +215,11 @@ def _moe(width, x, ids, weights):
     )
 
 
-def _call(m, seed, unrouted=False):
+def _call(m, seed, kind="routed"):
     g = torch.Generator(device="cuda").manual_seed(seed)
     x = torch.randn(m, HIDDEN, device="cuda", generator=g).to(torch.bfloat16)
     weights = torch.rand(m, TOPK, device="cuda", generator=g)
-    return x, _ids(m, seed, unrouted), weights
+    return x, _ids(m, seed, kind), weights
 
 
 def _separate(monkeypatch, *args):
@@ -260,15 +246,15 @@ def _count_plans(monkeypatch):
 )
 def test_grouped_moe_output(monkeypatch, width, m):
     calls = _count_plans(monkeypatch)
-    for unrouted in (False, True):
-        call = _call(m, m, unrouted)
+    for kind in ("routed", "unrouted", "repeated"):
+        call = _call(m, m, kind)
         ref = _separate(monkeypatch, width, *call)
         assert not calls
         out = _moe(width, *call)
         assert calls == ([m] if 187 <= m <= 1024 else [])
         calls.clear()
         assert out.isfinite().all() and torch.equal(out, ref)
-        if unrouted:
+        if kind == "unrouted":
             assert (out[m - m // 8 :] == 0).all()
 
 
@@ -283,7 +269,7 @@ def test_cuda_graph_replay(monkeypatch, width, m):
         out = _moe(width, x, ids, weights)
     assert calls == [m, m]
     for seed in range(1, 4):
-        fresh = _call(m, seed, unrouted=seed == 3)
+        fresh = _call(m, seed, ("routed", "unrouted", "repeated")[seed - 1])
         for dst, src in zip((x, ids, weights), fresh):
             dst.copy_(src)
         graph.replay()
@@ -291,10 +277,4 @@ def test_cuda_graph_replay(monkeypatch, width, m):
 
 
 if __name__ == "__main__":
-    # One process per expert width (see _layer). A negative code (killed by a signal) is
-    # a failure too.
-    codes = [
-        subprocess.call([sys.executable, "-m", "pytest", __file__, "-q", "-k", k])
-        for k in ("not w768", "w768")
-    ]
-    raise SystemExit(int(any(codes)))
+    raise SystemExit(pytest.main([__file__, "-q"]))
