@@ -302,7 +302,9 @@ def build_gemm_a8w4_tdm_task(
       wait``) instead of ``gpu.barrier``'s loadcnt/storecnt drain. They order
       only LDS and TDM traffic; nothing in that window hands data through
       global memory.
-    - ``defer_c_wait`` (fp4 stage-1 output, persistent): stage C at the arena's
+    - ``defer_c_wait`` (persistent; 1: fp4 stage-1 output, 2: any local output,
+      growing the arena so that C is clear of the prologue, and off where the
+      pipeline is too shallow): stage C at the arena's
       tail and skip the waits after its TDM store and the e8m0
       scale stores. The next tile's first fence retires both (tensor ops
       retire in issue order and the prologue writes only its first
@@ -334,8 +336,8 @@ def build_gemm_a8w4_tdm_task(
     if tile_meta is not None or item_hooks is not None:
         assert explicit_tile and persistent_workers, "S1F hooks need explicit tiles"
     if defer_c_wait:
-        assert stage1_quant_out and stage1_act and persistent_workers
-        assert not enable_ep_scatter
+        assert persistent_workers and not enable_ep_scatter
+        assert defer_c_wait == 2 or (stage1_quant_out and stage1_act)
     if a_ready is not None:
         assert explicit_tile and not tdm_as_in_prologue, (
             "a_ready gates the mainloop's first A issue; an A-scale prologue "
@@ -656,6 +658,21 @@ def build_gemm_a8w4_tdm_task(
         * num_waves
         * WAVE
     )
+    # Stages the mainloop issues before its first fence (mirrors run_mainloop).
+    _mid_compute = not (tile_m <= 32 or num_buffers <= 2)
+    _pro_stages = (
+        (num_buffers if next_stage_on else num_buffers - 1)
+        if _mid_compute
+        else num_buffers
+    )
+    if defer_c_wait == 2:
+        # Only the mid-loop fence retires the store in time.
+        defer_c_wait = int(
+            _mid_compute and not planar_lds_on and not tdm_as_in_prologue
+        )
+        deferred_c_b = defer_c_wait * (_pro_stages * PITCH + C_STORE_B)
+    else:
+        deferred_c_b = 0
     # After the epilogue's input fence, C occupies the tail and flush scratch
     # reuses the head. Reserve both even when the input arena is smaller.
     FLUSH_BYTES = get_flush_lds_size(num_waves)
@@ -665,6 +682,7 @@ def build_gemm_a8w4_tdm_task(
                 AS_FULL_OFF + (AS_FULL_B if tdm_as_in_prologue else 0),
                 K_PARTIAL_B if k_waves > 1 else 0,
                 FLUSH_BYTES + C_STORE_B,
+                deferred_c_b,
             ),
             128,
         )
@@ -673,13 +691,6 @@ def build_gemm_a8w4_tdm_task(
     C_OFF = _resident_c_off if reuse_resident_b else ARENA_B - C_STORE_B
     assert C_OFF >= FLUSH_BYTES
     GROUP_ARENA_B = ceildiv(max(ARENA_B, K_PARTIAL_B), 512) * 512
-    # Stages the mainloop issues before its first fence (mirrors run_mainloop).
-    _mid_compute = not (tile_m <= 32 or num_buffers <= 2)
-    _pro_stages = (
-        (num_buffers if next_stage_on else num_buffers - 1)
-        if _mid_compute
-        else num_buffers
-    )
     # Keep deferred output at the arena tail, clear of the next prologue and
     # the flush scratch. A persistent bf16 EP scatter can then retire its
     # gather-store under the next tile's prologue.
@@ -3225,6 +3236,7 @@ def launch_gemm_a8w4_tdm(
     defer_output_store_wait: Constexpr[int] = 0,
     ds_first_n: Constexpr[int] = -1,  # -1: per-shape HYPER_PARAMS default
     mma_prio: Constexpr[int] = 0,
+    persistent_lookahead: Constexpr[int] = 0,
 ):
     """Launch the grouped contiguous-M a8w4 MoE GEMM for gfx1250.
 
@@ -3252,6 +3264,10 @@ def launch_gemm_a8w4_tdm(
        check -- so the callers that choose cluster_n enforce it
        (batched_gemm_mxfp4._pick_cluster_n and its assert).
     """
+    # persistent_lookahead: a worker reads the expert and the row count of its next
+    # tile while it computes the current one, so only its first tile waits for the
+    # tile lookup. The body then takes both from here instead of loading them.
+    tile_meta = [None]
     gemm_task, block, _kname, cluster_m, layout = build_gemm_a8w4_tdm_task(
         K=K,
         tile_m=tile_m,
@@ -3298,7 +3314,14 @@ def launch_gemm_a8w4_tdm(
         defer_output_store_wait=defer_output_store_wait,
         ds_first_n=ds_first_n,
         mma_prio=mma_prio,
+        explicit_tile=int(bool(persistent_lookahead)),
+        defer_c_wait=2 if persistent_lookahead == 2 else 0,
+        tile_meta=tile_meta if persistent_lookahead else None,
     )
+    if persistent_lookahead:
+        assert persistent_workers and direct_expert_map and packed_expert_map
+        assert cluster_m == 1 and cluster_n == 1 and not persistent_contiguous_chunks
+        _kname += "_ahead" + ("_dcw" if layout["defer_c_wait"] else "")
     defer_output_store_wait_on = persistent_workers and defer_output_store_wait
 
     @flyc.kernel(name=_kname, known_block_size=[block, 1, 1])
@@ -3336,7 +3359,7 @@ def launch_gemm_a8w4_tdm(
                 arg_quant_scale,
                 arg_ep_row_map,
                 i32_m,
-                i32_n,
+                fx.Int32(i32_n) if persistent_lookahead else i32_n,
                 f32_swiglu_limit,
                 f32_situ_beta,
                 f32_situ_linear_beta,
@@ -3346,7 +3369,63 @@ def launch_gemm_a8w4_tdm(
                 arg_m_expert_tile_map if direct_expert_map else 0,
             )
 
-        if const_expr(persistent_workers > 0):
+        def tile_of_task(task_id, m_tiles, n_tiles):
+            # The task order of the body: 16 M tiles of one N column, then the next.
+            group = task_id // (16 * n_tiles)
+            in_group = task_id - group * (16 * n_tiles)
+            left = m_tiles - group * 16
+            group_tiles = (left < 16).select(left, 16)
+            n_tile = in_group // group_tiles
+            return group * 16 + in_group - n_tile * group_tiles, n_tile
+
+        def set_tile_meta(expert, rows):
+            # A subscript store in the loop body itself would become loop state.
+            tile_meta[0] = (expert, rows)
+
+        if const_expr(persistent_lookahead):
+            i32_ptr = fx.PointerType.get(
+                elem_ty=fx.Int32.ir_type,
+                address_space=fx.AddressSpace.Global,
+                alignment=4,
+            )
+            i64_ptr = fx.PointerType.get(
+                elem_ty=fx.Int64.ir_type,
+                address_space=fx.AddressSpace.Global,
+                alignment=8,
+            )
+            rows = fx.recast_iter(i32_ptr, arg_m_tile_map)[n_experts - 1]
+            m_tiles = ceildiv(rows, tile_m)
+            n_tiles = ceildiv(i32_n, tile_n)
+            tasks = m_tiles * n_tiles
+            tile_info = fx.recast_iter(i64_ptr, arg_m_expert_tile_map)
+            ahead = fx.make_rmem_tensor(2, fx.Int32)
+
+            def read_ahead(task_id):
+                # Past the last task: any entry of the map, nobody uses it.
+                m_tile, _ = tile_of_task(
+                    (task_id < tasks).select(task_id, 0), m_tiles, n_tiles
+                )
+                info = fx.Int64(tile_info[m_tile * (tile_m // expert_tile_m)])
+                return Vec.from_elements(
+                    [fx.Int32(info), fx.Int32(info >> fx.Int64(32))], fx.Int32
+                )
+
+            if fx.block_idx.x < tasks:
+                ahead.store(read_ahead(fx.Int32(fx.block_idx.x)))
+                for task_id in range(fx.block_idx.x, tasks, persistent_workers):
+                    m_tile, n_tile = tile_of_task(fx.Int32(task_id), m_tiles, n_tiles)
+                    info = Vec(ahead.load())
+                    expert = fx.Int32(rocdl.readfirstlane(T.i32, info[0])) & 0x7FFFFFFF
+                    end = fx.Int32(rocdl.readfirstlane(T.i32, info[1]))
+                    next_info = read_ahead(fx.Int32(task_id) + persistent_workers)
+                    set_tile_meta(expert, end - m_tile * tile_m)
+                    if end > m_tile * tile_m:
+                        run_task(m_tile, n_tile, 0)
+                    ahead.store(next_info)
+            if const_expr(layout["defer_c_wait"]):
+                # The last output store still reads this workgroup's LDS.
+                tdm_ops.tensor_wait(0)
+        elif const_expr(persistent_workers > 0):
             # Read the live route extent on every graph replay. The grid is
             # fixed, but workers only visit populated tiles. The stride is a
             # multiple of cluster_n so multicast peers remain in lockstep.

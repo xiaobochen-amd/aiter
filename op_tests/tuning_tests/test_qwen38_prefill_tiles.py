@@ -1,0 +1,92 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+"""Lookup of Qwen3.8-Flash-Next's A8W4 prefill tiles (from 1025 tokens on).
+
+No GPU: ``GPU_ARCHS`` and ``CU_NUM`` stand in for the device.
+"""
+
+import os
+from pathlib import Path
+
+os.environ.setdefault("GPU_ARCHS", "gfx1250")
+os.environ.setdefault("CU_NUM", "256")
+
+import pytest
+import torch
+
+from aiter import ActivationType, QuantType, dtypes
+from aiter.ops.flydsl import grouped_moe_gfx1250 as grouped
+
+NAME = "qwen38_flash_next_gfx1250_a8w4_prefill_tuned_grouped_fmoe.csv"
+TABLE = Path(__file__).resolve().parents[2] / "aiter/configs/model_configs" / NAME
+FP8 = torch.float8_e4m3fn
+
+
+@pytest.fixture(autouse=True)
+def table(monkeypatch):
+    monkeypatch.setenv("AITER_CONFIG_GROUPED_FMOE", str(TABLE))
+    monkeypatch.setattr(grouped, "get_gfx", lambda: "gfx1250")
+    grouped._GROUPED_CONFIG_CACHE.clear()
+    grouped._find_grouped_config.cache_clear()
+    yield
+    grouped._GROUPED_CONFIG_CACHE.clear()
+    grouped._find_grouped_config.cache_clear()
+
+
+def tiles(tokens, inter_dim, topk=11, q_dtype_a=FP8):
+    return grouped.resolve_tdm_tiles(
+        csv_token_count=tokens,
+        split_m=None,
+        model_dim=2560,
+        inter_dim=inter_dim,
+        experts=513,
+        topk=topk,
+        activation=ActivationType.Silu,
+        dtype=dtypes.bf16,
+        q_dtype_a=q_dtype_a,
+        q_dtype_w=dtypes.fp4x2,
+        quant_type=QuantType.per_1x32,
+        ep_fused=False,
+    )
+
+
+@pytest.mark.parametrize("inter_dim", [640, 768])
+def test_rows_from_1025_tokens(inter_dim):
+    for tokens in (257, 512, 1024):
+        assert tiles(tokens, inter_dim)[0] is None
+    for tokens, token in (
+        (1025, 2048),
+        (2048, 2048),
+        (3001, 4096),
+        (8192, 8192),
+        (8193, 16384),
+        (16384, 16384),
+        (20000, 16384),
+    ):
+        row, kw = tiles(tokens, inter_dim)
+        assert int(row["token"]) == token
+        for n, k, end in ((2 * inter_dim, 2560, ""), (2560, inter_dim, "2")):
+            assert n % kw["tile_n" + end] == 0 and k % 128 == 0
+            assert kw["persistent_workers" + end] > 0
+            assert kw["persistent_lookahead" + end] in (1, 2)
+        assert kw["packed_expert_map"] == 1
+        assert max(kw["tile_m"], kw["tile_m2"]) % min(kw["tile_m"], kw["tile_m2"]) == 0
+
+
+def test_other_calls_take_no_row():
+    assert tiles(4096, 512)[0] is None
+    assert tiles(4096, 640, topk=10)[0] is None
+    assert tiles(4096, 640, q_dtype_a=dtypes.fp4x2)[0] is None
+
+
+def test_default_table_list_holds_the_rows(monkeypatch):
+    """The merged table aiter loads by itself, not only the file named above."""
+    from aiter.jit.core import AITER_CONFIGS
+
+    monkeypatch.delenv("AITER_CONFIG_GROUPED_FMOE")
+    grouped._GROUPED_CONFIG_CACHE.clear()
+    grouped._find_grouped_config.cache_clear()
+    assert AITER_CONFIGS.AITER_CONFIG_GROUPED_FMOE_FILE != str(TABLE)
+    for inter_dim in (640, 768):
+        kw = tiles(16384, inter_dim)[1]
+        assert (kw["persistent_workers"], kw["persistent_lookahead"]) == (512, 1)

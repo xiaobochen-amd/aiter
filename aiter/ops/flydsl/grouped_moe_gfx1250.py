@@ -901,6 +901,8 @@ def _grouped_a8w4_tdm_moe(
     a_preshuffle=0,
     persistent_workers=0,
     persistent_workers2=0,
+    persistent_lookahead=0,
+    persistent_lookahead2=0,
     k_waves1=1,
     k_waves2=1,
     tiles_configured=False,
@@ -1772,6 +1774,7 @@ def _grouped_a8w4_tdm_moe(
             quant_scale=a2_scale,
             quant_wmma_rep=wmma_rep2,
             persistent_workers=persistent_workers,
+            persistent_lookahead=persistent_lookahead,
             m_expert_tile_map=_m_expert_tile_map,
             expert_tile_m=min(tile_m, tile_m2),
             packed_expert_map=int(_packed_expert_map),
@@ -1822,6 +1825,7 @@ def _grouped_a8w4_tdm_moe(
             ds_first_n=ds_first_n,
             mma_prio=mma_prio,
             persistent_workers=persistent_workers,
+            persistent_lookahead=persistent_lookahead,
             m_expert_tile_map=_m_expert_tile_map,
             expert_tile_m=min(tile_m, tile_m2),
             packed_expert_map=int(_packed_expert_map),
@@ -1881,6 +1885,7 @@ def _grouped_a8w4_tdm_moe(
             bias=_b2,
             num_buffers=num_buffers2,
             persistent_workers=persistent_workers2,
+            persistent_lookahead=persistent_lookahead2,
             persistent_contiguous_chunks=int(_stage2_contiguous_tasks),
             reuse_resident_b=int(_stage2_reuse_resident_b),
             defer_output_store_wait=defer_output_store_wait2,
@@ -1977,6 +1982,7 @@ def _grouped_a8w4_tdm_moe(
                         quant_scale=a2_scale,
                         quant_wmma_rep=wmma_rep2,
                         persistent_workers=persistent_workers,
+                        persistent_lookahead=persistent_lookahead,
                         m_expert_tile_map=_m_expert_tile_map,
                         expert_tile_m=min(tile_m, tile_m2),
                         packed_expert_map=int(_packed_expert_map),
@@ -2025,6 +2031,7 @@ def _grouped_a8w4_tdm_moe(
                         ds_first_n=ds_first_n,
                         mma_prio=mma_prio,
                         persistent_workers=persistent_workers,
+                        persistent_lookahead=persistent_lookahead,
                         m_expert_tile_map=_m_expert_tile_map,
                         expert_tile_m=min(tile_m, tile_m2),
                         packed_expert_map=int(_packed_expert_map),
@@ -2070,6 +2077,7 @@ def _grouped_a8w4_tdm_moe(
                     bias=_b2,
                     num_buffers=num_buffers2,
                     persistent_workers=persistent_workers2,
+                    persistent_lookahead=persistent_lookahead2,
                     persistent_contiguous_chunks=int(_stage2_contiguous_tasks),
                     reuse_resident_b=int(_stage2_reuse_resident_b),
                     defer_output_store_wait=defer_output_store_wait2,
@@ -2629,6 +2637,10 @@ def resolve_tdm_tiles(
         tdm_kw["packed_expert_map"] = _as_int(cfg_row.get("packed_expert_map"), 0)
         tdm_kw["reuse_resident_b2"] = _as_int(cfg_row.get("reuse_resident_b2"), 0)
         tdm_kw["rolled_drain"] = _as_int(cfg_row.get("rolled_drain"), 0)
+        tdm_kw["persistent_lookahead"] = _as_int(cfg_row.get("persistent_lookahead"), 0)
+        tdm_kw["persistent_lookahead2"] = _as_int(
+            cfg_row.get("persistent_lookahead2"), 0
+        )
         # split_k1/split_k2 split each GEMM's K across that many wave groups
         # inside one workgroup (k_waves); the grid stays the same. Blank or 0
         # (the model_configs/ merge fills a column an older table lacks with
