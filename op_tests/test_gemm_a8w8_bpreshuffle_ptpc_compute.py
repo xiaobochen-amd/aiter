@@ -3,7 +3,7 @@
 
 """gfx1250 FP8 per-token GEMM on the compute-bound kernel.
 
-Above 256 rows, gemm_a8w8_bpreshuffle runs the Qwen3.8-Flash-Next projections on
+Above 256 rows, gemm_a8w8_bpreshuffle runs most Qwen3.8-Flash-Next projections on
 the compute-bound 256x256 / 128x256 / 128x128 kernel in its ptpc mode
 (``flydsl_bpreshuffle_compute_wmma_*`` rows of
 configs/model_configs/qwen38_flash_next_gfx1250_a8w8_bpreshuffle_largem.csv). Its
@@ -125,9 +125,12 @@ def test_rejects_unaligned_rows():
         (300, 13312, 2560, True),
         (2048, 16384, 2560, True),
         (1100, 2560, 6144, True),
-        # The tuned rows keep 2560x6144 up to 896 rows and 16384x2560 up to 1024.
-        # Up to 1024 rows the packed in_proj is 16512 wide, which only 128-wide
-        # tiles divide, and those lose to its tuned rows.
+        # The packed in_proj, padded to a multiple of 256 columns.
+        (300, 16640, 2560, True),
+        (668, 16640, 2560, True),
+        (1000, 16640, 2560, True),
+        # ptpc rows serve 2560x6144 up to 896 rows, the tuned rows 16384x2560 up to 1024.
+        # Only 128-wide tiles divide 16512, and those lose to its tuned rows.
         (896, 2560, 6144, False),
         (1024, 16384, 2560, False),
         (1000, 16512, 2560, False),
@@ -145,6 +148,22 @@ def test_dispatch(m, n, k, hit):
     name = "" if config is None else config["kernelName"]
     assert name.startswith(PREFIX) is hit, name
     if hit:
+        out = aiter.gemm_a8w8_bpreshuffle(x, wq, xs, ws, None, torch.bfloat16)
+        assert _same(out, _gemm(REFERENCE, x, wq, xs, ws))
+
+
+def test_decode_rows_have_no_gaps():
+    """Every 2560x6144 batch between two rows takes the upper one, also where the tuned
+    table's padded lookup would skip to its 1024 row."""
+    _require_gfx1250()
+    if get_cu_num() != 256:
+        pytest.skip("the rows are tuned for 256 CUs")
+    n, k = 2560, 6144
+    ms, names = gemm_op_a8w8._gfx1250_largem_rows()[("gfx1250", 256, n, k, str(FP8))]
+    for m in (257, 300, 384, 385, 516, 600, 668, 708, 768, 800, 896):
+        x, wq, xs, ws = _operands(m, n, k, seed=m)
+        want = names[next(i for i, top in enumerate(ms) if m <= top)]
+        assert gemm_op_a8w8._bpreshuffle_config(x, wq)["kernelName"] == want
         out = aiter.gemm_a8w8_bpreshuffle(x, wq, xs, ws, None, torch.bfloat16)
         assert _same(out, _gemm(REFERENCE, x, wq, xs, ws))
 
