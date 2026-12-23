@@ -34,8 +34,9 @@ REFERENCE = "flydsl_bpreshuffle_wmma_t128x128x256_mw1_nw4_nb3_sk1_cm1_cn1"
 PREFIX = "flydsl_bpreshuffle_compute_wmma_"
 
 
-def _compute(tile, nb, cm, cn):
-    return f"{PREFIX}t{tile}_mw2_nw2_nb{nb}_sk1_cm{cm}_cn{cn}"
+def _compute(tile, nb, cm, cn, ps=1):
+    chained = f"_ps{ps}" if ps > 1 else ""
+    return f"{PREFIX}t{tile}_mw2_nw2_nb{nb}_sk1_cm{cm}_cn{cn}{chained}"
 
 
 def _require_gfx1250():
@@ -87,6 +88,36 @@ def test_matches_ptpc_kernel(tile, nb, cm, cn, m, n, k):
     ref = _gemm(REFERENCE, *args)
     out = _gemm(_compute(tile, nb, cm, cn), *args)
     assert _same(out, ref)
+
+
+@pytest.mark.parametrize(
+    "nb,cm,cn,ps,m,n",
+    [
+        (4, 1, 2, 2, 1100, 16384),
+        (4, 2, 4, 4, 4096, 16384),
+        (4, 4, 4, 16, 16384, 16384),
+        # an odd number of M tiles fits cluster_m to 1; one row in the last tile
+        (4, 4, 4, 16, 14849, 16384),
+        (4, 2, 1, 2, 1536, 13312),
+        # both buffers relocate C, and a chain of all 52 N tiles
+        (2, 2, 4, 2, 2048, 16384),
+        (4, 1, 1, 52, 300, 13312),
+    ],
+)
+def test_chained_tiles_match_ptpc_kernel(nb, cm, cn, ps, m, n):
+    """A workgroup that computes ps N tiles in turn, the next one loading while the
+    current one drains, writes the bits of one tile a workgroup."""
+    _require_gfx1250()
+    args = _operands(m, n, 2560, seed=m + n)
+    out = _gemm(_compute("256x256x128", nb, cm, cn, ps), *args)
+    assert _same(out, _gemm(REFERENCE, *args))
+
+
+def test_chain_must_divide_the_columns():
+    _require_gfx1250()
+    args = _operands(300, 13312, 2560, seed=15)
+    with pytest.raises(RuntimeError, match="persistent_n_tiles"):
+        _gemm(_compute("256x256x128", 4, 1, 1, 8), *args)
 
 
 def test_f16_out():
@@ -180,12 +211,17 @@ def test_dispatch_needs_aligned_rows():
 
 
 @pytest.mark.parametrize("scale_buffer_in_capture", [False, True])
-def test_cuda_graph_replay(scale_buffer_in_capture):
+@pytest.mark.parametrize(
+    "m,n,k,name",
+    [
+        (1000, 2560, 6144, _compute("128x128x128", 4, 2, 4)),
+        (2048, 16384, 2560, _compute("256x256x128", 4, 2, 4, 2)),
+    ],
+)
+def test_cuda_graph_replay(m, n, k, name, scale_buffer_in_capture):
     """A captured GEMM follows new activations on replay, whether its unit scale
     buffer was built before the capture or inside it."""
     _require_gfx1250()
-    m, n, k = 1000, 2560, 6144
-    name = _compute("128x128x128", 4, 2, 4)
     x, wq, xs, ws = _operands(m, n, k, seed=12)
     out = torch.empty((m, n), dtype=torch.bfloat16, device="cuda")
     stream = torch.cuda.Stream()
