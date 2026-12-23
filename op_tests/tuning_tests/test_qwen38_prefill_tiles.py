@@ -53,7 +53,8 @@ def tiles(tokens, inter_dim, topk=11, q_dtype_a=FP8):
 @pytest.mark.parametrize("inter_dim", [640, 768])
 def test_rows_from_1025_tokens(inter_dim):
     for tokens in (257, 512, 1024):
-        assert tiles(tokens, inter_dim)[0] is None
+        # The decode table may serve these; the prefill rows must not.
+        assert not tiles(tokens, inter_dim)[1].get("persistent_lookahead")
     for tokens, token in (
         (1025, 2048),
         (2048, 2048),
