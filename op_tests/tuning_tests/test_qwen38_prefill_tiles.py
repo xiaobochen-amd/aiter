@@ -98,6 +98,28 @@ def test_other_calls_take_no_row():
         assert not tiles(4096, **call)[1].get("persistent_lookahead")
 
 
+@pytest.mark.parametrize(
+    "name,value",
+    [
+        ("AITER_TDM_TILE_M", "64"),
+        ("AITER_TDM_TILE_K2", "128"),
+        ("AITER_TDM_NUM_BUFFERS", "2"),
+        ("AITER_TDM_N_WARP2", "4"),
+        ("AITER_GROUPED_GEMM_AS_PROLOGUE", "1"),
+        ("AITER_TDM_NEXT_STAGE_PREFETCH", "1"),
+        ("AITER_FLYDSL_PLANAR_LDS", "1"),
+        ("AITER_FLYDSL_MXFP4_CLUSTER_N", "2"),
+    ],
+)
+def test_an_override_takes_no_row(monkeypatch, name, value):
+    """A row's knobs only fit together: a sweep starts from the default tiles."""
+    monkeypatch.setenv(name, value)
+    for tokens in (2048, 16384):
+        assert not tiles(tokens, 640)[1].get("persistent_lookahead2")
+    monkeypatch.setenv(name, "" if "_TDM_" in name else "0")
+    assert tiles(16384, 640)[1]["persistent_lookahead2"] == 3
+
+
 def test_table_stays_out_of_the_merged_ones():
     """The merge takes every model_configs/*tuned_grouped_fmoe*.csv."""
     assert Path(grouped._QWEN38_PREFILL_CSV).is_file()

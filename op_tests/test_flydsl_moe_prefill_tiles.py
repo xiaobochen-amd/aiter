@@ -291,6 +291,57 @@ def test_chain_needs_more_stages_than_buffers(monkeypatch):
         _run(_moe_inputs(64, 768), 768)
 
 
+def test_chain_needs_tiles_as_tall_as_the_row_alignment(monkeypatch):
+    """Experts padded to 128 rows leave 64-row tiles without a row."""
+    knobs = {
+        "tile_m": 128,
+        "tile_n": 256,
+        "tile_k": 128,
+        "n_warp": 4,
+        "num_buffers": 3,
+        "tile_m2": 64,
+        "packed_expert_map": 1,
+        "persistent_workers2": 256,
+        "persistent_lookahead2": 3,
+    }
+    _with_tiles(monkeypatch, knobs)
+    with pytest.raises(ValueError, match="as tall as the row alignment"):
+        _run(_moe_inputs(64, 640), 640)
+
+
+@pytest.mark.parametrize(
+    "name,value",
+    [
+        ("AITER_TDM_TILE_M", "64"),
+        ("AITER_GROUPED_GEMM_AS_PROLOGUE", "1"),
+        ("AITER_TDM_NEXT_STAGE_PREFETCH", "1"),
+    ],
+)
+def test_an_override_runs_on_the_default_tiles(monkeypatch, name, value):
+    inputs = _moe_inputs(8192, 640)
+    tuned = _run(inputs, 640)
+    monkeypatch.setenv(name, value)
+    calls = _spy(monkeypatch)
+    assert torch.equal(tuned, _run(inputs, 640))
+    assert calls["gemm"] == [(64, 0, 0), (64, 0, 0)]
+
+
+def _decode_tokens():
+    return sorted({int(row["token"]) for row in grouped._qwen38_smallm_rows()})
+
+
+@pytest.mark.parametrize("inter_dim", [640, 768])
+@pytest.mark.parametrize("tokens", [t for t in _decode_tokens() if t >= 128])
+def test_decode_row_gives_the_default_tiles_bytes(monkeypatch, tokens, inter_dim):
+    row, knobs = _tiles(tokens, inter_dim)
+    assert int(row["token"]) == tokens and knobs["tile_m"] != 64
+    inputs = _moe_inputs(tokens, inter_dim)
+    tuned = _run(inputs, inter_dim)
+    _with_tiles(monkeypatch, {})
+    assert torch.equal(tuned, _run(inputs, inter_dim))
+    assert tuned.isfinite().all() and tuned[0].any()
+
+
 @pytest.mark.parametrize("tokens,inter_dim", [(8192, 768), (16384, 640)])
 def test_lookahead_in_a_replayed_graph(monkeypatch, tokens, inter_dim):
     """The row count of a replay is read on the device, not at capture."""

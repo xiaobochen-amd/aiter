@@ -1058,6 +1058,13 @@ def _grouped_a8w4_tdm_moe(
             f"divide their max ({_align_m}); otherwise a GEMM tile straddles "
             "two experts and silently computes against the wrong weights"
         )
+    # A chained tile must hold a row: where the other GEMM's tiles are taller, the end
+    # of an expert's padding is a tile without one.
+    if 3 in (persistent_lookahead, persistent_lookahead2) and tile_m != tile_m2:
+        raise ValueError(
+            "[grouped-moe] persistent_lookahead=3 needs tiles as tall as the row "
+            f"alignment ({_align_m}), got tile_m={tile_m} and tile_m2={tile_m2}"
+        )
     # Empty experts take no rows, so at most min(E, routes) experts pad their
     # tail: a decode batch launches a few M tiles instead of one per expert.
     _routes = token_num * topk
@@ -2502,6 +2509,41 @@ def _qwen38_prefill_rows():
         return tuple(csv.DictReader(f))
 
 
+def _qwen38_prefill_overridden() -> bool:
+    """Whether the environment sets a tile, wave grid, cluster or prologue of its own.
+    The knobs of a prefill row only fit together, so such a call takes none of them."""
+
+    def env(name):
+        return os.environ.get(name, "").strip()
+
+    return (
+        any(
+            env(f"AITER_TDM_{knob}{stage}")
+            for knob in (
+                "TILE_M",
+                "TILE_N",
+                "TILE_K",
+                "NUM_BUFFERS",
+                "M_WARP",
+                "N_WARP",
+            )
+            for stage in ("", "2")
+        )
+        or any(
+            env(name) not in ("", "0")
+            for name in (
+                "AITER_GROUPED_GEMM_AS_PROLOGUE",
+                "AITER_TDM_NEXT_STAGE_PREFETCH",
+                "AITER_FLYDSL_PLANAR_LDS",
+            )
+        )
+        or any(
+            env(f"AITER_FLYDSL_MXFP4_CLUSTER_{axis}") not in ("", "-1", "0", "1")
+            for axis in "MN"
+        )
+    )
+
+
 def _qwen38_smallm_keys(activation, dtype, q_dtype_w, quant_type) -> tuple:
     """The key columns of the Qwen3.8 decode table besides the shape and q_dtype_a, as
     (column, value) pairs for _qwen38_smallm_row: the device and the call's dtypes."""
@@ -2619,7 +2661,10 @@ def resolve_tdm_tiles(
     if not ep_fused:
         if 0 < int(csv_token_count) <= _QWEN38_SMALLM_MAX_M:
             qwen38_row = _qwen38_smallm_row
-        elif int(csv_token_count) >= _QWEN38_PREFILL_MIN_M:
+        elif (
+            int(csv_token_count) >= _QWEN38_PREFILL_MIN_M
+            and not _qwen38_prefill_overridden()
+        ):
             qwen38_row = _qwen38_prefill_row
     if qwen38_row is not None:
         cfg_row = qwen38_row(
@@ -3175,10 +3220,11 @@ def _choose_gather_reduce_vec(token_num: int, model_dim: int) -> int:
 
 
 def _choose_gather_reduce_block(token_num: int, model_dim: int, vec: int) -> int:
-    """Lanes of a gather-reduce workgroup: a whole row once there are tokens enough
-    to keep every CU busy with one workgroup a token, else 256."""
+    """Lanes of a gather-reduce workgroup, 256 or a whole row: once there are tokens
+    enough to keep every CU busy with one workgroup a token, and where the second of
+    two workgroups would idle half its lanes or more. Wider rows gain nothing."""
     row_lanes, rest = divmod(int(model_dim) // 2, vec)
-    if token_num <= 1024 or rest or row_lanes % 32 or not 256 < row_lanes <= 1024:
+    if token_num <= 1024 or rest or row_lanes % 32 or not 256 < row_lanes <= 384:
         return 256
     return row_lanes
 

@@ -284,20 +284,27 @@ def flydsl_grouped_gemm_a8w4_masked(
         raise ValueError(
             "persistent_lookahead needs the packed expert map and a plain worker loop"
         )
+    next_stage_on = _select_bool_env(
+        "AITER_TDM_NEXT_STAGE_PREFETCH", next_stage_prefetch
+    )
+    as_in_prologue_on = _select_bool_env(
+        "AITER_GROUPED_GEMM_AS_PROLOGUE", tdm_as_in_prologue
+    )
     if persistent_lookahead == 3 and (
         a_is_fp4
         or a_preshuffled
         or row_major_ascale
-        or tdm_as_in_prologue
-        or next_stage_prefetch
+        or as_in_prologue_on
+        or next_stage_on
         or lds_soa_load_interleave
         or int(expert_tile_m or tile_m) != int(tile_m)
         or K % tile_k
         or K // tile_k <= num_buffers
     ):
         raise ValueError(
-            "persistent_lookahead=3 chains a8w4 tiles as tall as the row alignment, "
-            f"with more K tiles than buffers; got tile_m={tile_m} of {expert_tile_m}, "
+            "persistent_lookahead=3 chains a8w4 tiles as tall as the expert map's, "
+            "with more K tiles than buffers and neither a next-stage prefetch nor "
+            f"scales in the prologue; got tile_m={tile_m} of {expert_tile_m}, "
             f"K={K}, tile_k={tile_k}, num_buffers={num_buffers}"
         )
     if persistent_workers:
@@ -363,9 +370,9 @@ def flydsl_grouped_gemm_a8w4_masked(
     tdm_spec = (
         int(cluster_n),
         int(cluster_m),
-        int(_select_bool_env("AITER_TDM_NEXT_STAGE_PREFETCH", next_stage_prefetch)),
+        next_stage_on,
         int(waves_per_tensor_tdm),
-        int(_select_bool_env("AITER_GROUPED_GEMM_AS_PROLOGUE", tdm_as_in_prologue)),
+        as_in_prologue_on,
         int(_select_tdm_b_th(tdm_b_th)),
     )
     ep_spec = (
