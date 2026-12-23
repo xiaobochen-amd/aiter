@@ -393,6 +393,7 @@ def flydsl_grouped_gemm_a8w4_masked(
         expert_tile_map_ptr,
         *moe_spec,
         specialization_key=(
+            int(N),
             gemm_spec,
             route_spec,
             quant_spec,
