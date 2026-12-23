@@ -930,7 +930,9 @@ def _grouped_a8w4_tdm_moe(
     from aiter.ops.flydsl.moe_kernels import (
         flydsl_moe_fused_ep_route_quant_compact,
         flydsl_moe_fused_quant_preshuffle,
+        flydsl_moe_plan_quant,
         flydsl_moe_topids_to_rows,
+        plan_quant_eligible,
     )
 
     device = hidden_states.device
@@ -1102,6 +1104,23 @@ def _grouped_a8w4_tdm_moe(
         and token_num * topk <= _FUSED_ROUTE_PSUM_MAX_NUMEL
         and int(E) <= _fused_route_psum_max_experts()
     )
+    # Past that limit, up to PLAN_QUANT_MAX_TOKENS: one launch lays out the routes and
+    # quantizes A, in place of the route, psum-remap and quant launches.
+    _plan_quant = (
+        not herd_topk
+        and not _compact
+        and not _is_ep
+        and not enable_ep_scatter
+        and not a_preshuffled
+        and not _fused_tp_route
+        and data_format == "a8w4"
+        and a1_scale is None
+        and plan_quant_eligible(hidden_states, topk_ids, E)
+    )
+    if _plan_quant:
+        # It writes the packed expert map along the way, which spares each GEMM
+        # workgroup a dependent read.
+        _packed_expert_map = True
     # MegaMoE A-preshuffle EP path: the LDS route kernel -1-fills row_to_token
     # (no fill launch), routes on MegaMoE's aligned per-rank expert slice (no
     # g2l-LUT launch), and the apre scatter zeroes the route counter after the
@@ -1224,7 +1243,7 @@ def _grouped_a8w4_tdm_moe(
                 contiguous_expert_mask=_direct_ep_mask,
                 row_to_token=_apre_row_to_token if _apre_route_fold else None,
             )
-    elif not _fused_tp_route:
+    elif not _fused_tp_route and not _plan_quant:
         _fuse_ep_route_quant = False
         if herd_topk:
             from aiter.ops.flydsl.herd_topk import herd_route_psum
@@ -1276,6 +1295,9 @@ def _grouped_a8w4_tdm_moe(
         psum = None
     elif herd_psum is not None:
         psum = herd_psum
+    elif _plan_quant:
+        # The A quant launch below writes the psum and the rows.
+        psum = topids_to_rows = _masked_m = None
     elif _fused_tp_route:
         # masked_m/starts are not read on this path; AITER_TDM_FUSED_ROUTE_EMIT_AUX=1
         # writes them anyway for debugging.
@@ -1492,6 +1514,7 @@ def _grouped_a8w4_tdm_moe(
     # dummy topk_ids, so its token count cannot size a per-token scale buffer.
     _compact_ascale = (
         not _compact
+        and not _plan_quant
         and _tp_psum_params is None
         and not _prequantized
         and not a_preshuffled
@@ -1569,6 +1592,19 @@ def _grouped_a8w4_tdm_moe(
         and not _compact_ascale
     ):
         a1_payload, a1_scale = _fe_presort["payload"], _fe_presort["scale"]
+    elif _plan_quant:
+        a1_payload, a1_scale, psum, topids_to_rows, _m_expert_tile_map = (
+            flydsl_moe_plan_quant(
+                hidden_states,
+                topk_ids,
+                experts=E,
+                contiguous_m=contiguous_m,
+                tile_m=_align_m,
+                wmma_rep=wmma_rep,
+                quant_mode=_quant_mode,
+                expert_tile_m=min(tile_m, tile_m2),
+            )
+        )
     else:
         a1_payload, a1_scale = flydsl_moe_fused_quant_preshuffle(
             hidden_states.reshape(1, token_num, _src_width),
