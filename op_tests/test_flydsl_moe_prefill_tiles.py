@@ -177,6 +177,75 @@ def test_lookahead_loop(monkeypatch, tile_m, tile_m2, workers, lookahead):
     assert torch.equal(plain, _run(inputs, 640))
 
 
+# (tile, (m_warp, n_warp), buffers) of GEMM1 and GEMM2: K stages that do and do not
+# divide into the buffers, so that a tile starts at any of them.
+CHAINS = [
+    ((128, 256, 256), (2, 2), 2, (128, 512, 128), (2, 2), 3),
+    ((64, 256, 128), (1, 4), 3, (64, 512, 128), (1, 4), 2),
+    ((128, 256, 128), (2, 4), 3, (128, 256, 128), (2, 2), 2),
+    ((64, 256, 256), (1, 4), 4, (64, 256, 128), (1, 4), 4),
+]
+
+
+@pytest.mark.parametrize("inter_dim", [640, 768])
+@pytest.mark.parametrize("workers", [1, 96, 1024])
+@pytest.mark.parametrize("chain", CHAINS)
+def test_chained_tiles(monkeypatch, chain, workers, inter_dim):
+    """One worker for all tiles, more tiles than workers, and workers without one."""
+    t1, w1, nb1, t2, w2, nb2 = chain
+    inputs = _moe_inputs(700 if workers > 1 else 40, inter_dim, seed=workers)
+    knobs = {
+        "tile_m": t1[0],
+        "tile_n": 256,
+        "tile_k": 128,
+        "n_warp": 4,
+        "num_buffers": 3,
+        "tile_m2": t2[0],
+    }
+    _with_tiles(monkeypatch, knobs)
+    plain = _run(inputs, inter_dim)
+    chained = {
+        "packed_expert_map": 1,
+        "tile_m": t1[0],
+        "tile_n": t1[1],
+        "tile_k": t1[2],
+        "m_warp": w1[0],
+        "n_warp": w1[1],
+        "num_buffers": nb1,
+        "tile_m2": t2[0],
+        "tile_n2": t2[1],
+        "tile_k2": t2[2],
+        "m_warp2": w2[0],
+        "n_warp2": w2[1],
+        "num_buffers2": nb2,
+        "persistent_workers": workers,
+        "persistent_workers2": workers,
+        "persistent_lookahead": 3,
+        "persistent_lookahead2": 3,
+    }
+    _with_tiles(monkeypatch, chained)
+    for _ in range(3):
+        assert torch.equal(plain, _run(inputs, inter_dim))
+
+
+def test_chain_needs_more_stages_than_buffers(monkeypatch):
+    """With as many K tiles as buffers nothing retires the last output store in time."""
+    knobs = {
+        "tile_m": 64,
+        "tile_n": 256,
+        "tile_k": 128,
+        "n_warp": 4,
+        "num_buffers": 3,
+        "tile_k2": 256,
+        "packed_expert_map": 1,
+        "persistent_workers2": 256,
+        "persistent_lookahead2": 3,
+    }
+    _with_tiles(monkeypatch, knobs)
+    with pytest.raises(ValueError, match="more K tiles than buffers"):
+        _run(_moe_inputs(64, 768), 768)
+
+
 @pytest.mark.parametrize("tokens,inter_dim", [(8192, 768), (16384, 640)])
 def test_lookahead_in_a_replayed_graph(monkeypatch, tokens, inter_dim):
     """The row count of a replay is read on the device, not at capture."""

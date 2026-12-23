@@ -178,7 +178,8 @@ def flydsl_grouped_gemm_a8w4_masked(
     buffer capacity. Workers traverse the live device-side tile range.
     With persistent_lookahead a worker looks its next tile up while it computes the
     current one; 2 also leaves the output store of a tile in flight under the first
-    loads of the next, which takes more LDS where both do not fit side by side.
+    loads of the next, which takes more LDS where both do not fit side by side. 3
+    chains the tiles: the loads of a tile start while the one before it finishes.
     Preshuffled MXFP4 A uses logical (M/16, K/128, 4, 16, 32) tiles, with the
     innermost 32 FP4 values packed into 16 bytes.
     """
@@ -270,8 +271,8 @@ def flydsl_grouped_gemm_a8w4_masked(
     ):
         raise ValueError("persistent and pipeline policies must be 0 or 1")
     persistent_lookahead = int(persistent_lookahead) if persistent_workers else 0
-    if persistent_lookahead not in (0, 1, 2):
-        raise ValueError("persistent_lookahead must be 0, 1 or 2")
+    if persistent_lookahead not in (0, 1, 2, 3):
+        raise ValueError("persistent_lookahead must be 0, 1, 2 or 3")
     if persistent_lookahead and (
         not packed_expert_map
         or m_expert_tile_map is None
@@ -282,6 +283,22 @@ def flydsl_grouped_gemm_a8w4_masked(
     ):
         raise ValueError(
             "persistent_lookahead needs the packed expert map and a plain worker loop"
+        )
+    if persistent_lookahead == 3 and (
+        a_is_fp4
+        or a_preshuffled
+        or row_major_ascale
+        or tdm_as_in_prologue
+        or next_stage_prefetch
+        or lds_soa_load_interleave
+        or int(expert_tile_m or tile_m) != int(tile_m)
+        or K % tile_k
+        or K // tile_k <= num_buffers
+    ):
+        raise ValueError(
+            "persistent_lookahead=3 chains a8w4 tiles as tall as the row alignment, "
+            f"with more K tiles than buffers; got tile_m={tile_m} of {expert_tile_m}, "
+            f"K={K}, tile_k={tile_k}, num_buffers={num_buffers}"
         )
     if persistent_workers:
         if cluster_m != 1:

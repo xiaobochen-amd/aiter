@@ -68,7 +68,7 @@ def test_rows_from_1025_tokens(inter_dim):
         for n, k, end in ((2 * inter_dim, 2560, ""), (2560, inter_dim, "2")):
             assert n % kw["tile_n" + end] == 0 and k % 128 == 0
             assert kw["persistent_workers" + end] > 0
-            assert kw["persistent_lookahead" + end] in (1, 2)
+            assert kw["persistent_lookahead" + end] in (1, 2, 3)
         assert kw["packed_expert_map"] == 1
         assert max(kw["tile_m"], kw["tile_m2"]) % min(kw["tile_m"], kw["tile_m2"]) == 0
 
@@ -89,4 +89,4 @@ def test_default_table_list_holds_the_rows(monkeypatch):
     assert AITER_CONFIGS.AITER_CONFIG_GROUPED_FMOE_FILE != str(TABLE)
     for inter_dim in (640, 768):
         kw = tiles(16384, inter_dim)[1]
-        assert (kw["persistent_workers"], kw["persistent_lookahead"]) == (512, 1)
+        assert (kw["persistent_workers"], kw["persistent_lookahead"]) == (512, 3)
